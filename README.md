@@ -15,10 +15,10 @@ Vector search benchmark on **ClickHouse**, following the *Common Baseline for th
 docker compose build
 docker compose up -d db
 docker compose run --rm populate                  # DATASET=cohere-small-100k by default
-docker compose run --rm benchmark db 8 1000 10
+docker compose run --rm benchmark db 2 1000 10
 ```
 
-Pick the dataset with `DATASET`, e.g. `DATASET=glove-200-angular docker compose run --rm benchmark db 8 1000 10`.
+Pick the dataset with `DATASET`, e.g. `DATASET=glove-200-angular docker compose run --rm benchmark db 2 1000 10`.
 Every step runs without prompts and returns a non-zero exit code on failure.
 
 Off the course server, fetch the files first (prints size and sha256 of every file):
@@ -28,7 +28,7 @@ docker compose run --rm download                                         # $DATA
 docker compose run --rm download python3 /app/scripts/download.py all    # the four available datasets
 ```
 
-Everything for all four datasets (populate, goal 8 at k = 10 and 100):
+Everything for all four datasets (populate, query 1 benchmark at k = 10 and 100):
 
 ```bash
 scripts/run_all.sh
@@ -91,17 +91,25 @@ One MergeTree table per dataset, DDL in [`sql/ddl.sql`](sql/ddl.sql) in two mark
 
 Peak RSS of the ClickHouse server is sampled every 100 ms during load and index build.
 
-## Goals CLI
+## Queries CLI
 
-`db <goal> <params...>`, details and the query behind each goal in [`docs/goals.md`](docs/goals.md).
+`db <query> <params...>`, query numbers as in the course's query list. Details, decisions and the SQL behind each
+query in [`docs/queries.md`](docs/queries.md). Vectors are given by id; `<ids>` is a comma-separated list.
 
-The goals are being redefined after the last class, so goals 1, 2 and 7 were removed. Only the benchmark is kept:
-
-| Goal | Command | Status |
+| Query | Command | What it returns |
 | --- | --- | --- |
-| 8 | `db 8 <n_queries> <k>` | benchmark: recall@k and latency over the first n test queries |
+| 1 | `db 1 <n_queries> <k>` | ground truth check: recall@k and latency of the first n test queries via the index |
+| 2 | `db 2 <id> <k>` | k nearest neighbours of a vector |
+| 3 | `db 3 <ids> <k>` | k nearest neighbours of each vector in the set |
+| 4 | `db 4 <ids> <k>` | k nearest neighbours of the set in total (nearest to any member) |
+| 5 | `db 5 <id> <r>` | all vectors within cosine distance r |
+| 6 | `db 6 <ids> <r>` | all vectors within r of any vector in the set |
+| 7 | `db 7 <id_a> <id_b> <r>` | tunnel: vectors within r of the segment between a and b (proposal) |
+| 10 | `db 10 <id> <r1> <r3>` | donut: vectors with r1 ≤ distance ≤ r3 |
+| 11 | `db 11 <ids> <r>` | distance statistics (mean, median, stddev, variance, quartiles, histogram) per vector |
 
-The meeting notes for the old goals are in [`archive/q&a.md`](archive/q&a.md).
+Queries 8 (cluster KNN), 9 and 12 are parked or not defined yet. The meeting notes for the old goals are in
+[`archive/q&a.md`](archive/q&a.md).
 
 ## Results
 
@@ -110,7 +118,7 @@ measured by the client around the whole call; `db_p*_ms` is ClickHouse's own ela
 (`elapsed_ns` from the `X-ClickHouse-Summary` response header). The numbers committed now come from a
 machine with an AMD Ryzen 7 7840HS (native Linux, 4 db cores / 8 GB), not from the course server.
 
-Goal 8 protocol: 200 warm-up queries, then the first `n` test queries 3 times per setting. Settings are
+Query 1 protocol: 200 warm-up queries, then the first `n` test queries 3 times per setting. Settings are
 `hnsw_candidate_list_size_for_search` (ef_search) values, default `16,64,256`; `exact` runs a brute-force scan.
 Override with `SETTINGS`, `REPEATS` and `WARMUP`, e.g. `SETTINGS=64,256,exact`.
 

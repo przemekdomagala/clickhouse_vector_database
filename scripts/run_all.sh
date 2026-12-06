@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Populate each dataset and run the goal 8 benchmark (k = 10 and 100) through the standard compose services.
+# Populate each dataset and run the query 1 benchmark (k = 10 and 100) through the standard compose services.
 # Usage: scripts/run_all.sh [dataset ...]   (default: the four available datasets)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -14,7 +14,7 @@ for DATASET in "${datasets[@]}"; do
     export DATASET
     echo "===== $DATASET ====="
     [ "${SKIP_POPULATE:-0}" = 1 ] || run populate
-    run benchmark db 8 1000 10
-    run benchmark db 8 1000 100
+    run benchmark db 1 1000 10
+    run benchmark db 1 1000 100
 done
 exit $status
