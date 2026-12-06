@@ -11,16 +11,17 @@ GROUP = os.environ.get("GROUP", "group12")
 SYSTEM = "clickhouse"
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "/results")
 
-# Section 1 (rows, dim, test queries, true neighbors per query) and section 8 (goal 2 radius).
+# Section 1 (rows, dim, test queries, true neighbors per query).
+# pubmed-arxiv was removed from the Hugging Face repo and is dropped; uform-wiki-1m is skipped (10 neighbors).
 DATASETS = {
-    "cohere-small-100k":           dict(rows=100_000,   dim=768, queries=1_000,   neighbors=1000, radius=0.142),
-    "nytimes-256-angular":         dict(rows=290_000,   dim=256, queries=10_000,  neighbors=1000, radius=0.604),
-    "glove-200-angular":           dict(rows=1_183_514, dim=200, queries=10_000,  neighbors=100,  radius=0.563),
-    "pubmed-arxiv":                dict(rows=400_335,   dim=768, queries=1_000,   neighbors=1000, radius=0.269),
-    "ccnews-nomic-768-normalized": dict(rows=495_328,   dim=768, queries=1_000,   neighbors=100,  radius=0.198),
-    "uform-wiki-1m":               dict(rows=1_000_000, dim=256, queries=100_000, neighbors=10,   radius=None),
+    "cohere-small-100k":           dict(rows=100_000,   dim=768, queries=1_000,   neighbors=1000),
+    "nytimes-256-angular":         dict(rows=290_000,   dim=256, queries=10_000,  neighbors=1000),
+    "glove-200-angular":           dict(rows=1_183_514, dim=200, queries=10_000,  neighbors=100),
+    "pubmed-arxiv":                dict(rows=400_335,   dim=768, queries=1_000,   neighbors=1000),
+    "ccnews-nomic-768-normalized": dict(rows=495_328,   dim=768, queries=1_000,   neighbors=100),
+    "uform-wiki-1m":               dict(rows=1_000_000, dim=256, queries=100_000, neighbors=10),
 }
-DEFAULT_DATASETS = [d for d in DATASETS if d != "uform-wiki-1m"]
+DEFAULT_DATASETS = [d for d in DATASETS if d not in ("pubmed-arxiv", "uform-wiki-1m")]
 
 BUILD_COLUMNS = ["group", "system", "version", "dataset", "ingest_s", "index_s", "index_type", "db_mb",
                  "index_mb", "peak_mem_mb", "cpu", "cores", "ram_gb", "date", "kmeans_s"]
