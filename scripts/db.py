@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""db <goal> <params...> -- the goals CLI from section 8 of the baseline.
+"""db <goal> <params...> -- the goals CLI. Only goal 8 (benchmark) for now; new goals are added to GOALS.
 
 The dataset is selected with the DATASET environment variable (default cohere-small-100k).
 Goal 8 options (environment): SETTINGS (comma list of ef_search values and/or 'exact', default 16,64,256),
@@ -13,15 +13,9 @@ from common import (DATASETS, GROUP, SEARCH_COLUMNS, SYSTEM, Monitor, UsageError
                     dataset_name, file_source, percentile, table_name)
 
 USAGE = """usage: db <goal> <params...>
-  db 1 <id> <k>              k nearest neighbors of a stored vector
-  db 2 <id> <radius>         vectors within a cosine distance radius (at most 100)
-  db 7 <id_a> <id_b>         cosine distance between two stored vectors
   db 8 <n_queries> <k>       benchmark: first n test queries, recall@k and latency
-  goals 3, 4, 5, 6 are not implemented (optional / undecided in the baseline)
 dataset: DATASET=<name> (default cohere-small-100k)"""
 
-KNN_SQL = """SELECT id, cosineDistance(vector, {{q:Array(Float32)}}) AS distance FROM {table}
-ORDER BY cosineDistance(vector, {{q:Array(Float32)}}) LIMIT {limit}"""
 IDS_SQL = "SELECT id FROM {table} ORDER BY cosineDistance(vector, {{q:Array(Float32)}}) LIMIT {limit}"
 
 
@@ -37,62 +31,6 @@ def parse_int(value, name, lo, hi):
 
 def parse_k(value, meta):
     return parse_int(value, "k", 1, min(100, meta["neighbors"]))
-
-
-def parse_id(value, meta, name="id"):
-    return parse_int(value, name, 0, meta["rows"] - 1)
-
-
-def stored_vector(c, table, vid):
-    rows = c.query(f"SELECT vector FROM {table} WHERE id = {vid}").result_rows
-    if not rows:
-        raise RuntimeError(f"id {vid} not found in {table}")
-    return rows[0][0]
-
-
-def neighbors_of(c, table, vid, limit):
-    q = stored_vector(c, table, vid)
-    rows = c.query(KNN_SQL.format(table=table, limit=limit + 1), parameters={"q": q}).result_rows
-    return [(i, d) for i, d in rows if i != vid][:limit]
-
-
-def print_pairs(rows):
-    for i, d in rows:
-        print(f"{i} {d:.9g}")
-
-
-def goal_1(c, table, meta, args):
-    if len(args) != 2:
-        raise UsageError("db 1 <id> <k>")
-    vid, k = parse_id(args[0], meta), parse_k(args[1], meta)
-    print_pairs(neighbors_of(c, table, vid, k))
-
-
-def goal_2(c, table, meta, args):
-    if len(args) != 2:
-        raise UsageError("db 2 <id> <radius>")
-    vid = parse_id(args[0], meta)
-    try:
-        radius = float(args[1])
-    except ValueError:
-        raise UsageError(f"<radius> must be a number, got {args[1]!r}")
-    if not 0 <= radius <= 2:
-        raise UsageError(f"<radius> must be in 0..2, got {radius}")
-    rows = [(i, d) for i, d in neighbors_of(c, table, vid, 100) if d <= radius]
-    print_pairs(rows)
-    print(f"results: {len(rows)}", file=sys.stderr)
-
-
-def goal_7(c, table, meta, args):
-    if len(args) != 2:
-        raise UsageError("db 7 <id_a> <id_b>")
-    a, b = parse_id(args[0], meta, "id_a"), parse_id(args[1], meta, "id_b")
-    found = c.command(f"SELECT count() FROM {table} WHERE id IN ({a}, {b})")
-    if found != len({a, b}):
-        raise RuntimeError(f"ids {a}, {b} not both found in {table}")
-    d = c.command(f"""SELECT cosineDistance((SELECT vector FROM {table} WHERE id = {a}),
-                                           (SELECT vector FROM {table} WHERE id = {b}))""")
-    print(f"{float(d):.9g}")
 
 
 def search_settings():
@@ -157,14 +95,7 @@ def goal_8(c, table, meta, args):
               f"db_p99={row['db_p99_ms']}ms queries={n * repeats} peak_mem_mb={mon.peak_mb}")
 
 
-def not_implemented(goal):
-    def run(*_):
-        raise UsageError(f"goal {goal} is not implemented (optional / undecided in the baseline)")
-    return run
-
-
-GOALS = {"1": goal_1, "2": goal_2, "3": not_implemented(3), "4": not_implemented(4), "5": not_implemented(5),
-         "6": not_implemented(6), "7": goal_7, "8": goal_8}
+GOALS = {"8": goal_8}
 
 
 def main(argv):
