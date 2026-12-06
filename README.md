@@ -107,8 +107,8 @@ The meeting notes for the old goals are in [`archive/q&a.md`](archive/q&a.md).
 
 `results/build.csv` and `results/search.csv` use the baseline columns (section 7). Latency `p50/p95/p99_ms` is
 measured by the client around the whole call; `db_p*_ms` is ClickHouse's own elapsed time for the query
-(`elapsed_ns` from the `X-ClickHouse-Summary` response header). The numbers committed now come from a laptop
-(AMD Ryzen 7 7840HS, WSL2, 4 db cores / 5 GB), not from the course server.
+(`elapsed_ns` from the `X-ClickHouse-Summary` response header). The numbers committed now come from a
+machine with an AMD Ryzen 7 7840HS (native Linux, 4 db cores / 8 GB), not from the course server.
 
 Goal 8 protocol: 200 warm-up queries, then the first `n` test queries 3 times per setting. Settings are
 `hnsw_candidate_list_size_for_search` (ef_search) values, default `16,64,256`; `exact` runs a brute-force scan.
@@ -121,8 +121,8 @@ Override with `SETTINGS`, `REPEATS` and `WARMUP`, e.g. `SETTINGS=64,256,exact`.
 - One HNSW index per data part. Merges rebuild it, so the table is merged to one part before the index is built.
 - `hnsw_candidate_list_size_for_search` below `k` appears to behave like `k`: on cohere, k = 100 gives the same
   recall at ef 16 and 64, so k = 100 sweeps need ef values above 100.
-- Index build is CPU-heavy (M = 32): on 4 cores it took 55 s (cohere), 169 s (nytimes), 315 s (ccnews)
-  and 723 s (glove).
+- Index build is CPU-heavy (M = 32): on 4 cores it took 42 s (cohere), 140 s (nytimes), 234 s (ccnews)
+  and 586 s (glove).
 - With M = 32 / ef_construction = 128, ef_search up to 256 does not reach recall@10 = 0.95 on nytimes (0.93) and
   glove (0.87); those need larger ef_search or M (M5 tuning).
 - The whole index must be in memory to search. The vector index cache defaults to 5 GB, which matters with a
