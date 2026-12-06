@@ -100,3 +100,32 @@ biology data.
 Parameters: two sets of vectors (e.g. two id ranges). Returns the distance between their centroids and how far
 each set's vectors are from the other set's nearest neighbours. Production ML systems monitor this to see when new
 data no longer looks like the training data, which signals that a model should be retrained.
+
+---
+
+## Open questions for the next class
+
+### Query 3 - KNN, set of vectors, k for each
+
+- [ ] If query 3 is timed and compared across groups, is parallel execution allowed, or should every group report
+  with one search at a time? Parallel results on an idle 4-core database look 2-4× faster.
+
+### Query 7 - tunnel between two vectors
+
+Proposal: the tunnel is a capsule, i.e. every vector within distance r of the straight segment from a to b.
+Parameters: `db 7 <id_a> <id_b> <r>`; the width r is not in the original list and has to be added for any
+definition.
+
+Vectors are normalized first, so Euclidean distance matches cosine distance (squared Euclidean = 2 × cosine
+distance). For a vector x, its position t on the segment (clamped to 0..1) and its distance to the segment are:
+
+```math
+t = \mathrm{clamp}\left(\frac{(x - a)\cdot(b - a)}{\lVert b - a \rVert^2},\ 0,\ 1\right), \qquad d(x) = \lVert x - (a + t\,(b - a)) \rVert \le r
+```
+
+Both endpoints are excluded. Output `id distance_to_segment position`, sorted by position from a (0) to b (1).
+
+### Query 11 - batch analytics
+
+- [ ] Should the distribution be reported as quartiles, as a histogram of distances, or both? The original list
+  marks this with "?".
