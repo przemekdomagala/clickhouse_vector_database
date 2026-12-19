@@ -1,51 +1,47 @@
-import csv
-import datetime
+"""Shared helpers: datasets, connection, input files, output formatting."""
+import math
 import os
-import threading
-import time
 
 import clickhouse_connect
-import psutil
 
 GROUP = os.environ.get("GROUP", "group12")
 SYSTEM = "clickhouse"
+TABLE = "vectors"
+ADB_DIR = os.environ.get("ADB_DIR", os.path.expanduser("~/ADB"))
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "/results")
+HOST_RESULTS_DIR = os.environ.get("HOST_RESULTS_DIR", RESULTS_DIR)
+# ~/ADB is mounted read-only at /adb in the db container and reached by ClickHouse as user_files/adb.
+SERVER_ADB = "adb"
 
-# Section 1 (rows, dim, test queries, true neighbors per query).
-# pubmed-arxiv was removed from the Hugging Face repo and is dropped; uform-wiki-1m is skipped (10 neighbors).
+# short name -> folder name in ~/ADB
 DATASETS = {
-    "cohere-small-100k":           dict(rows=100_000,   dim=768, queries=1_000,   neighbors=1000),
-    "nytimes-256-angular":         dict(rows=290_000,   dim=256, queries=10_000,  neighbors=1000),
-    "glove-200-angular":           dict(rows=1_183_514, dim=200, queries=10_000,  neighbors=100),
-    "pubmed-arxiv":                dict(rows=400_335,   dim=768, queries=1_000,   neighbors=1000),
-    "ccnews-nomic-768-normalized": dict(rows=495_328,   dim=768, queries=1_000,   neighbors=100),
-    "uform-wiki-1m":               dict(rows=1_000_000, dim=256, queries=100_000, neighbors=10),
+    "cohere": "cohere-small-100k",
+    "nytimes": "nytimes-256-angular",
+    "glove": "glove-200-angular",
+    "ccnews": "ccnews-nomic-768-normalized",
 }
-DEFAULT_DATASETS = [d for d in DATASETS if d not in ("pubmed-arxiv", "uform-wiki-1m")]
 
-BUILD_COLUMNS = ["group", "system", "version", "dataset", "ingest_s", "index_s", "index_type", "db_mb",
-                 "index_mb", "peak_mem_mb", "cpu", "cores", "ram_gb", "date", "kmeans_s"]
-SEARCH_COLUMNS = ["group", "system", "version", "dataset", "k", "setting_name", "setting_value", "recall",
-                  "p50_ms", "p95_ms", "p99_ms", "db_p50_ms", "db_p95_ms", "db_p99_ms"]
+# The vector printed by every query: float32 values in shortest form, comma-separated.
+VEC_STR = "arrayStringConcat(arrayMap(x -> toString(x), vector), ',')"
 
 
 class UsageError(Exception):
-    pass
+    """Bad arguments: exit code 2."""
 
 
-def dataset_name():
-    name = os.environ.get("DATASET", "cohere-small-100k")
-    if name not in DATASETS:
-        raise UsageError(f"unknown DATASET {name!r}; expected one of: {', '.join(DATASETS)}")
-    return name
+class QueryError(Exception):
+    """Runtime failure: exit code 1."""
 
 
-def table_name(dataset):
-    return dataset.replace("-", "_")
-
-
-def file_source(dataset, file, structure):
-    return f"file('data/{dataset}/{file}', 'CSVWithNames', '{structure}')"
+def dataset_folder(name):
+    """Short name (cohere) or full folder name (cohere-small-100k) -> (folder name, absolute path)."""
+    folder = DATASETS.get(name, name)
+    if folder not in DATASETS.values() and not os.path.isdir(os.path.join(ADB_DIR, folder)):
+        raise UsageError(f"unknown dataset {name!r}; expected one of: {', '.join(DATASETS)}")
+    path = os.path.join(ADB_DIR, folder)
+    if not os.path.isdir(path):
+        raise UsageError(f"dataset folder {path} not found")
+    return folder, path
 
 
 def client():
@@ -57,87 +53,84 @@ def client():
     )
 
 
-def percentile(values, p):
-    s = sorted(values)
-    pos = (len(s) - 1) * p / 100
-    lo = int(pos)
-    hi = min(lo + 1, len(s) - 1)
-    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+def table_exists(c):
+    return bool(c.command(f"EXISTS TABLE {TABLE}"))
 
 
-def append_csv(name, columns, row):
-    path = os.path.join(RESULTS_DIR, name)
-    new = not os.path.exists(path) or os.path.getsize(path) == 0
-    with open(path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=columns)
-        if new:
-            w.writeheader()
-        w.writerow(row)
-    os.chmod(path, 0o666)
+def table_dim(c):
+    if not table_exists(c):
+        raise QueryError(f"table {TABLE} does not exist; run 'db load <dataset>' first")
+    rows = c.query(f"SELECT length(vector) FROM {TABLE} LIMIT 1").result_rows
+    if not rows:
+        raise QueryError(f"table {TABLE} is empty; run 'db load <dataset>' first")
+    return rows[0][0]
 
 
-def today():
-    return datetime.date.today().isoformat()
+# ---------- arguments ----------
 
-
-def cpu_model():
+def to_int(text, name, minimum=None):
     try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-    except OSError:
-        pass
-    return ""
+        value = int(text)
+    except ValueError:
+        raise UsageError(f"{name} must be an integer, got {text!r}") from None
+    if minimum is not None and value < minimum:
+        raise UsageError(f"{name} must be at least {minimum}, got {value}")
+    return value
 
 
-def server_info(c):
-    version = c.command("SELECT version()")
-    cores = c.command("SELECT value FROM system.settings WHERE name = 'max_threads'")
-    cores = "".join(ch for ch in str(cores) if ch.isdigit())
-    ram = c.query("""SELECT metric, value FROM system.asynchronous_metrics
-                     WHERE metric IN ('CGroupMemoryTotal', 'OSMemoryTotal')""").result_rows
-    ram = dict(ram)
-    ram_bytes = ram.get("CGroupMemoryTotal") or ram.get("OSMemoryTotal") or 0
-    return dict(version=version, cores=cores, ram_gb=round(ram_bytes / 2**30, 1))
+def to_float(text, name):
+    try:
+        value = float(text)
+    except ValueError:
+        raise UsageError(f"{name} must be a number, got {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise UsageError(f"{name} must be a non-negative number, got {text!r}")
+    return value
 
 
-class Monitor:
-    """Peak RSS summed over the ClickHouse server processes, sampled every 100 ms.
+class Vector:
+    """One input vector: float values plus the original text (printed back as is by query 12)."""
 
-    Requires the client container to share the db container's PID namespace (pid: service:db).
+    def __init__(self, values, text):
+        self.values = values
+        self.text = text
+
+
+def read_vectors(path, count=None):
+    """Read a file with one comma-separated vector per line.
+
+    Tolerated: a trailing comma, [brackets], blank lines and a header line that is not numeric.
     """
-
-    def __init__(self, interval=0.1):
-        self.interval = interval
-        self.peak = 0
-        self._stop = threading.Event()
-
-    def _sample(self):
-        total = 0
-        for p in psutil.process_iter(["name"]):
+    if not os.path.isfile(path):
+        raise UsageError(f"file {path} not found")
+    vectors = []
+    with open(path) as f:
+        for number, line in enumerate(f, 1):
+            text = line.strip().strip("[]").strip().rstrip(",").strip()
+            if not text:
+                continue
+            tokens = [t.strip() for t in text.split(",")]
             try:
-                if (p.info["name"] or "").startswith("clickhouse"):
-                    total += p.memory_info().rss
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        return total
+                values = [float(t) for t in tokens]
+            except ValueError:
+                if not vectors and number == 1:
+                    continue  # header
+                raise UsageError(f"{path}:{number}: not a comma-separated vector") from None
+            vectors.append(Vector(values, ",".join(tokens)))
+    if not vectors:
+        raise UsageError(f"{path}: no vectors")
+    dims = {len(v.values) for v in vectors}
+    if len(dims) != 1:
+        raise UsageError(f"{path}: vectors have different lengths {sorted(dims)}")
+    if count is not None and len(vectors) != count:
+        raise UsageError(f"{path}: expected {count} vector(s), found {len(vectors)}")
+    return vectors
 
-    def _run(self):
-        while not self._stop.is_set():
-            self.peak = max(self.peak, self._sample())
-            time.sleep(self.interval)
 
-    def __enter__(self):
-        self.peak = self._sample()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-        return self
+def check_dim(vectors, dim, path):
+    if len(vectors[0].values) != dim:
+        raise UsageError(f"{path}: vectors have {len(vectors[0].values)} dimensions, the table has {dim}")
 
-    def __exit__(self, *exc):
-        self._stop.set()
-        self._thread.join()
 
-    @property
-    def peak_mb(self):
-        return round(self.peak / 2**20, 1)
+def fmt(x):
+    return "nan" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:.9g}"

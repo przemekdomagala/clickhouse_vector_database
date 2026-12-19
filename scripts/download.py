@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch dataset files from Hugging Face into /data/<dataset>/ and print size + sha256.
+"""Fetch train/test/ground_truth from Hugging Face into $ADB_DIR/<dataset>/ and print size + sha256.
 
-Usage: download.py [dataset ...|all]   (default: $DATASET)
-Only needed off the course server; there the files are already present.
+Usage: ./db download <dataset ...|all>   (cohere, nytimes, glove, ccnews)
+Only needed off the course server, where ~/ADB already holds the files (plus test_plan.txt and inputs/,
+which are not on Hugging Face).
 """
 import hashlib
 import json
@@ -10,11 +11,10 @@ import os
 import sys
 import urllib.request
 
-from common import DATASETS, DEFAULT_DATASETS
+from common import ADB_DIR, DATASETS
 
 BASE = "https://huggingface.co/datasets/zuzaj/ADB/resolve/main"
 TREE = "https://huggingface.co/api/datasets/zuzaj/ADB/tree/main"
-DATA = os.environ.get("DATA_DIR", "/data")
 FILES = ["manifest.json", "train.csv", "test.csv", "ground_truth.csv"]
 
 
@@ -41,7 +41,7 @@ def remote_sizes(dataset):
 
 
 def download(dataset):
-    target = os.path.join(DATA, dataset)
+    target = os.path.join(ADB_DIR, dataset)
     os.makedirs(target, exist_ok=True)
     expected = remote_sizes(dataset)
     for name in FILES:
@@ -57,13 +57,16 @@ def download(dataset):
 
 def main():
     os.umask(0)
-    names = sys.argv[1:] or [os.environ.get("DATASET", "cohere-small-100k")]
+    names = sys.argv[1:]
+    if not names:
+        raise SystemExit("usage: db download <dataset ...|all>")
     if names == ["all"]:
-        names = DEFAULT_DATASETS
+        names = list(DATASETS)
     for name in names:
-        if name not in DATASETS:
-            raise SystemExit(f"unknown dataset {name!r}")
-        download(name)
+        folder = DATASETS.get(name, name)
+        if folder not in DATASETS.values():
+            raise SystemExit(f"unknown dataset {name!r}; expected one of: {', '.join(DATASETS)}")
+        download(folder)
 
 
 if __name__ == "__main__":

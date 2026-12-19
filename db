@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Common course CLI for the ClickHouse vector database (group12), run through Podman.
+#
+#   ./db load <dataset>             create the table and fill it with ~/ADB/<dataset>/train.csv
+#   ./db exec <query> <params...>   run one query (1-12) on the loaded data, print the result
+#   ./db clean                      empty and drop the table
+#   ./db test <dataset>             measured cycle: load, every line of test_plan.txt, clean
+#
+# Helpers: ./db build | start | stop | sql | download <dataset|all>
+# Datasets: cohere, nytimes, glove, ccnews (or the full folder names in ~/ADB).
+# Configuration: environment variables or a .env file next to this script (see .env.example).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [ -f "$REPO/.env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$REPO/.env"
+    set +a
+fi
+
+ENGINE="${DB_ENGINE:-podman}"
+IMAGE="${DB_IMAGE:-group12-clickhouse-vector:latest}"
+DB_CONTAINER="${DB_CONTAINER:-group12-db}"
+DB_VOLUME="${DB_VOLUME:-group12-db-data}"
+ADB_DIR="${ADB_DIR:-$HOME/ADB}"
+RESULTS_DIR="${RESULTS_DIR:-$REPO/results}"
+DB_MEM="${DB_MEM:-12g}"
+CLIENT_MEM="${CLIENT_MEM:-2g}"
+
+die() { echo "db: $*" >&2; exit 2; }
+warn() { echo "db: $*" >&2; }
+
+usage() {
+    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+command -v "$ENGINE" >/dev/null 2>&1 || die "'$ENGINE' not found (set DB_ENGINE=docker to use Docker)"
+
+# ---------- resource limits ----------
+
+ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)"
+if [ -z "${DB_CPUSET:-}" ] || [ -z "${CLIENT_CPUSET:-}" ]; then
+    # baseline: 4 cores for the database, 1 for the client; shrink on smaller machines
+    if [ "$ncpu" -ge 5 ]; then
+        : "${DB_CPUSET:=0-3}" "${CLIENT_CPUSET:=4}"
+    elif [ "$ncpu" -ge 2 ]; then
+        : "${DB_CPUSET:=0-$((ncpu - 2))}" "${CLIENT_CPUSET:=$((ncpu - 1))}"
+    else
+        : "${DB_CPUSET:=0}" "${CLIENT_CPUSET:=0}"
+    fi
+fi
+
+count_cpus() {  # "0-3,6" -> 5
+    local n=0 part
+    IFS=',' read -ra parts <<< "$1"
+    for part in "${parts[@]}"; do
+        if [[ "$part" == *-* ]]; then n=$((n + ${part#*-} - ${part%-*} + 1)); else n=$((n + 1)); fi
+    done
+    echo "$n"
+}
+
+controllers=""
+if [ "$ENGINE" = podman ]; then
+    controllers="$(podman info --format '{{.Host.CgroupControllers}}' 2>/dev/null || true)"
+fi
+has_controller() { [ "$ENGINE" != podman ] || [[ " ${controllers//[\[\]]/} " == *" $1 "* ]]; }
+
+limits() {  # limits <cpuset> <memory>
+    if has_controller cpuset; then
+        echo "--cpuset-cpus=$1"
+    elif has_controller cpu; then
+        echo "--cpus=$(count_cpus "$1")"
+    fi
+    if has_controller memory; then
+        echo "--memory=$2"
+        echo "--memory-swap=$2"
+    fi
+}
+
+limit_warnings() {
+    if ! has_controller cpuset; then
+        if has_controller cpu; then
+            warn "cgroup controller 'cpuset' is not delegated to this user: using --cpus quota instead of pinning cores"
+        else
+            warn "cgroup controllers 'cpuset' and 'cpu' are not delegated to this user: no CPU limit"
+        fi
+    fi
+    has_controller memory || warn "cgroup controller 'memory' is not delegated to this user: no memory limit"
+}
+
+nofile() {
+    local hard
+    hard="$(ulimit -Hn)"
+    if [ "$hard" = unlimited ] || [ "$hard" -ge 262144 ]; then echo 262144; else echo "$hard"; fi
+}
+
+# ---------- image and database container ----------
+
+image_exists() { "$ENGINE" image inspect "$IMAGE" >/dev/null 2>&1; }
+
+build() {
+    echo "db: building image $IMAGE" >&2
+    "$ENGINE" build -t "$IMAGE" "$REPO" >&2
+}
+
+ensure_image() { image_exists || build; }
+
+adb_real() {
+    [ -d "$ADB_DIR" ] || die "dataset folder $ADB_DIR not found (set ADB_DIR)"
+    readlink -f "$ADB_DIR"
+}
+
+db_running() { [ "$("$ENGINE" container inspect -f '{{.State.Running}}' "$DB_CONTAINER" 2>/dev/null)" = true ]; }
+
+start_db() {
+    ensure_image
+    if ! db_running; then
+        if "$ENGINE" container inspect "$DB_CONTAINER" >/dev/null 2>&1; then
+            "$ENGINE" start "$DB_CONTAINER" >/dev/null
+        else
+            limit_warnings
+            local adb n
+            adb="$(adb_real)"
+            n="$(nofile)"
+            # shellcheck disable=SC2046
+            "$ENGINE" run -d --name "$DB_CONTAINER" \
+                --security-opt label=disable \
+                $(limits "$DB_CPUSET" "$DB_MEM") \
+                --ulimit "nofile=$n:$n" \
+                -e CLICKHOUSE_RUN_AS_ROOT=1 \
+                -v "$DB_VOLUME:/db" \
+                -v "$adb:/adb:ro" \
+                "$IMAGE" >/dev/null
+        fi
+    fi
+    local i
+    for i in $(seq 1 120); do
+        if "$ENGINE" exec "$DB_CONTAINER" clickhouse-client -q 'SELECT 1' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    "$ENGINE" logs --tail 30 "$DB_CONTAINER" >&2 || true
+    die "ClickHouse did not start in 120 s"
+}
+
+stop_db() {
+    if "$ENGINE" container inspect "$DB_CONTAINER" >/dev/null 2>&1; then
+        "$ENGINE" rm -f "$DB_CONTAINER" >/dev/null
+        echo "db: container $DB_CONTAINER removed (data volume $DB_VOLUME kept)"
+    fi
+}
+
+# ---------- client ----------
+
+run_client() {  # run_client <subcommand> <args...>
+    local sub="$1"
+    shift
+    local adb
+    adb="$(adb_real)"
+    mkdir -p "$RESULTS_DIR"
+
+    # Arguments that name existing files are made absolute and their folders mounted read-only at the same path.
+    local -a args=() mounts=()
+    local -A seen=(["$adb"]=1)
+    local a abs dir
+    for a in "$@"; do
+        if [ -f "$a" ] && { [[ "$a" == */* ]] || [[ "$a" == *.csv ]] || [[ "$a" == *.txt ]]; }; then
+            abs="$(readlink -f "$a")"
+            dir="$(dirname "$abs")"
+            if [[ "$dir/" != "$adb/"* ]] && [ -z "${seen[$dir]:-}" ]; then
+                mounts+=(-v "$dir:$dir:ro")
+                seen[$dir]=1
+            fi
+            args+=("$abs")
+        else
+            args+=("$a")
+        fi
+    done
+
+    # Shares the database's PID, network and (host) cgroup namespace so the client can read the database
+    # container's CPU and memory counters.
+    # shellcheck disable=SC2046
+    "$ENGINE" run --rm \
+        --pid "container:$DB_CONTAINER" \
+        --network "container:$DB_CONTAINER" \
+        --cgroupns host \
+        --security-opt label=disable \
+        $(limits "$CLIENT_CPUSET" "$CLIENT_MEM") \
+        -e CH_HOST=localhost \
+        -e ADB_DIR="$adb" \
+        -e RESULTS_DIR=/results \
+        -e HOST_RESULTS_DIR="$RESULTS_DIR" \
+        -e GROUP="${GROUP:-group12}" \
+        -e DB_HOSTNAME="$(hostname)" \
+        -e Q1_BATCH="${Q1_BATCH:-}" \
+        -v "$adb:$adb:ro" \
+        -v "$REPO/scripts:/app/scripts:ro" \
+        -v "$REPO/sql:/app/sql:ro" \
+        -v "$RESULTS_DIR:/results" \
+        "${mounts[@]}" \
+        --entrypoint python3 \
+        "$IMAGE" /app/scripts/db.py "$sub" "${args[@]}"
+}
+
+# ---------- main ----------
+
+[ $# -ge 1 ] || usage
+cmd="$1"
+shift
+case "$cmd" in
+    load | exec | clean | test)
+        start_db
+        run_client "$cmd" "$@"
+        ;;
+    build) build ;;
+    start) start_db && echo "db: $DB_CONTAINER is running" ;;
+    stop) stop_db ;;
+    sql)
+        start_db
+        "$ENGINE" exec -it "$DB_CONTAINER" clickhouse-client "$@"
+        ;;
+    download)
+        # Off the course server only: fetch train/test/ground_truth from Hugging Face into $ADB_DIR.
+        ensure_image
+        mkdir -p "$ADB_DIR"
+        adb="$(readlink -f "$ADB_DIR")"
+        "$ENGINE" run --rm --security-opt label=disable \
+            -e ADB_DIR="$adb" -v "$adb:$adb" -v "$REPO/scripts:/app/scripts:ro" \
+            --entrypoint python3 "$IMAGE" /app/scripts/download.py "$@"
+        ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command '$cmd' (expected load, exec, clean, test, build, start, stop, sql, download)" ;;
+esac
