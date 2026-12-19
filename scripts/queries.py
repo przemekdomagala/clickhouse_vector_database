@@ -16,14 +16,27 @@ from common import (SERVER_ADB, TABLE, VEC_STR, QueryError, UsageError, check_di
                     table_dim, to_float, to_int)
 
 Q = "{q:Array(Float32)}"
-QS = "{qs:Array(Array(Float32))}"
-# One row per (table row, input vector): p.1 = 0-based index of the input vector, p.2 = distance to it.
-SET_DISTANCES = f"arrayMap((q, i) -> (i, cosineDistance(vector, q)), {QS}, range(length({QS}))) AS p"
 SQL_DIR = os.environ.get("SQL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sql"))
 
 
-def floats(vectors):
-    return [v.values for v in vectors]
+def set_params(vectors):
+    return {f"q{i}": v.values for i, v in enumerate(vectors)}
+
+
+def set_consts(n):
+    return [f"{{q{i}:Array(Float32)}}" for i in range(n)]
+
+
+def per_vector(exprs):
+    """ARRAY JOIN that turns every table row into one row per query vector: p.1 = 0-based index of the query
+    vector, p.2 = cosine distance to it.
+
+    Each query vector is its own constant (a parameter or a scalar subquery). Passing them as one array
+    constant instead (arrayMap over Array(Array(Float32))) makes ClickHouse copy the whole array for every
+    table row, which measured 10-45x slower and used GBs of memory.
+    """
+    pairs = ", ".join(f"({i}, cosineDistance(vector, {e}))" for i, e in enumerate(exprs))
+    return f"ARRAY JOIN [{pairs}] AS p"
 
 
 def select_vectors(c, id_subquery, order, params):
@@ -111,7 +124,7 @@ class Query1(Step):
     `1 <test.csv> <ground_truth.csv>`. k = min(100, neighbours per query in the ground truth) (the agreed
     Recall@100). Both files are uploaded to scratch tables before the clock starts (like reading the input
     files); the measured part is the search of all test vectors, Q1_BATCH (default 100) per table scan, and
-    the comparison.
+    the comparison. Each test vector of a batch is a scalar subquery on the scratch table (see per_vector).
     """
     SCRATCH = ("q1_test", "q1_truth")
     PASS_RECALL = 0.95
@@ -160,19 +173,14 @@ class Query1(Step):
             raise QueryError(f"cannot read {path}: {r.stderr.strip()}")
 
     def run(self):
-        sql = f"""
-            WITH (SELECT arraySort(x -> x.1, groupArray((id, vector))) FROM q1_test
-                  WHERE has({{ids:Array(UInt64)}}, id)) AS qs
-            SELECT qs[p.1].1 AS query_id, arrayMap(x -> x.2, groupArraySorted({self.k})((p.2, id))) AS nn
-            FROM {TABLE}
-            ARRAY JOIN arrayMap((q, i) -> (i, cosineDistance(vector, q.2)), qs, arrayEnumerate(qs)) AS p
-            GROUP BY p.1
-            SETTINGS max_block_size = 8192"""
         found = {}
         for start in range(0, len(self.ids), self.batch):
             chunk = self.ids[start:start + self.batch]
-            for qid, nn in self.c.query(sql, parameters={"ids": chunk}).result_rows:
-                found[qid] = nn
+            exprs = [f"(SELECT vector FROM q1_test WHERE id = {i})" for i in chunk]
+            sql = f"""SELECT p.1 AS qi, arrayMap(x -> x.2, groupArraySorted({self.k})((p.2, id)))
+                      FROM {TABLE} {per_vector(exprs)} GROUP BY qi"""
+            for qi, nn in self.c.query(sql).result_rows:
+                found[chunk[qi]] = nn
         hits = sum(len(self.truth[q] & set(found.get(q, []))) for q in self.ids)
         exact = sum(1 for q in self.ids if set(found.get(q, [])) == self.truth[q])
         total = len(self.ids) * self.k
@@ -229,7 +237,7 @@ class Query3(SetStep):
     def __init__(self, c, params):
         super().__init__(c, params)
         expect(params, ["set.csv", "k"])
-        self.qs = floats(self.load_set(params[0]))
+        self.qs = self.load_set(params[0])
         ks = [to_int(k, "k", 1) for k in params[1].split(",")]
         if len(ks) == 1:
             ks *= len(self.qs)
@@ -239,8 +247,8 @@ class Query3(SetStep):
 
     def run(self):
         sql = f"""SELECT p.1 AS qi, arrayMap(x -> x.2, groupArraySorted({max(self.ks)})((p.2, id)))
-                  FROM {TABLE} ARRAY JOIN {SET_DISTANCES} GROUP BY qi"""
-        nn = dict(self.c.query(sql, parameters={"qs": self.qs}).result_rows)
+                  FROM {TABLE} {per_vector(set_consts(len(self.qs)))} GROUP BY qi"""
+        nn = dict(self.c.query(sql, parameters=set_params(self.qs)).result_rows)
         lists = [list(nn.get(i, []))[:k] for i, k in enumerate(self.ks)]
         vecs = vectors_by_id(self.c, [i for ids in lists for i in ids])
         return [vecs[i] for ids in lists for i in ids]
@@ -253,13 +261,14 @@ class Query4(SetStep):
     def __init__(self, c, params):
         super().__init__(c, params)
         expect(params, ["set.csv", "k"])
-        self.qs = floats(self.load_set(params[0]))
+        self.qs = self.load_set(params[0])
         self.k = to_int(params[1], "k", 1)
 
     def run(self):
-        order = f"arrayMin(q -> cosineDistance(vector, q), {QS})"
+        ds = [f"cosineDistance(vector, {e})" for e in set_consts(len(self.qs))]
+        order = f"least({', '.join(ds)})" if len(ds) > 1 else ds[0]
         sub = f"SELECT id FROM {TABLE} ORDER BY {order}, id LIMIT {{k:UInt64}}"
-        return select_vectors(self.c, sub, order, {"qs": self.qs, "k": self.k})
+        return select_vectors(self.c, sub, order, {**set_params(self.qs), "k": self.k})
 
 
 class Query5(OneVectorStep):
@@ -287,13 +296,13 @@ class Query6(SetStep):
     def __init__(self, c, params):
         super().__init__(c, params)
         expect(params, ["set.csv", "r"])
-        self.qs = floats(self.load_set(params[0]))
+        self.qs = self.load_set(params[0])
         self.r = to_float(params[1], "r")
 
     def run(self):
-        sql = f"""SELECT p.1 AS qi, id FROM {TABLE} ARRAY JOIN {SET_DISTANCES}
+        sql = f"""SELECT p.1 AS qi, id FROM {TABLE} {per_vector(set_consts(len(self.qs)))}
                   WHERE p.2 <= {{r:Float64}} ORDER BY qi, p.2, id"""
-        rows = self.c.query(sql, parameters={"qs": self.qs, "r": self.r}).result_rows
+        rows = self.c.query(sql, parameters={**set_params(self.qs), "r": self.r}).result_rows
         vecs = vectors_by_id(self.c, [i for _, i in rows])
         counts = [0] * len(self.qs)
         for qi, _ in rows:
@@ -327,13 +336,14 @@ class Query8(SetStep):
     def __init__(self, c, params):
         super().__init__(c, params)
         expect(params, ["set.csv", "r"])
-        self.qs = floats(self.load_set(params[0]))
+        self.qs = self.load_set(params[0])
         self.r = to_float(params[1], "r")
 
     def run(self):
         sql = f"""SELECT p.1 AS qi, avg(p.2), quantileExactInclusive(0.5)(p.2), stddevPop(p.2), varPop(p.2)
-                  FROM {TABLE} ARRAY JOIN {SET_DISTANCES} WHERE p.2 <= {{r:Float64}} GROUP BY qi"""
-        stats = {r[0]: r[1:] for r in self.c.query(sql, parameters={"qs": self.qs, "r": self.r}).result_rows}
+                  FROM {TABLE} {per_vector(set_consts(len(self.qs)))} WHERE p.2 <= {{r:Float64}} GROUP BY qi"""
+        params = {**set_params(self.qs), "r": self.r}
+        stats = {r[0]: r[1:] for r in self.c.query(sql, parameters=params).result_rows}
         return [",".join(fmt(x) for x in stats.get(i, (None,) * 4)) for i in range(len(self.qs))]
 
 
@@ -393,17 +403,15 @@ class Query11(OneVectorStep):
         cand = self.c.query(f"""SELECT id, cosineDistance(vector, {Q}) AS d FROM {TABLE}
                                 ORDER BY d, id LIMIT {{m:UInt64}}""",
                             parameters={"q": self.q, "m": self.m}).result_rows
-        dq = dict(cand)
-        sql = f"""
-            WITH (SELECT groupArray((id, vector)) FROM {TABLE} WHERE has({{ids:Array(UInt64)}}, id)) AS cand
-            SELECT cand[p.1].1 AS cid, groupArraySorted({self.k})(p.2) AS ds
-            FROM {TABLE}
-            ARRAY JOIN arrayMap((x, i) -> (i, cosineDistance(vector, x.2)), cand, arrayEnumerate(cand)) AS p
-            WHERE id != cand[p.1].1
-            GROUP BY p.1"""
+        cids = [cid for cid, _ in cand]
+        exprs = [f"(SELECT vector FROM {TABLE} WHERE id = {cid})" for cid in cids]
+        sql = f"""SELECT p.1 AS qi, groupArraySorted({self.k})(p.2) AS ds
+                  FROM {TABLE} {per_vector(exprs)}
+                  WHERE id != [{', '.join(map(str, cids))}][p.1 + 1]
+                  GROUP BY qi"""
         kth = {}
-        for cid, ds in self.c.query(sql, parameters={"ids": list(dq)}).result_rows:
-            kth[cid] = ds[self.k - 1] if len(ds) >= self.k else float("inf")
+        for qi, ds in self.c.query(sql).result_rows:
+            kth[cids[qi]] = ds[self.k - 1] if len(ds) >= self.k else float("inf")
         result = [cid for cid, d in cand if d <= kth.get(cid, float("inf"))]
         vecs = vectors_by_id(self.c, result)
         return [vecs[i] for i in result]
@@ -421,8 +429,8 @@ class Query12(SetStep):
 
     def run(self):
         sql = f"""SELECT p.1 AS qi, groupArraySorted({self.k})(p.2) AS ds
-                  FROM {TABLE} ARRAY JOIN {SET_DISTANCES} GROUP BY qi"""
-        rows = self.c.query(sql, parameters={"qs": floats(self.vectors)}).result_rows
+                  FROM {TABLE} {per_vector(set_consts(len(self.vectors)))} GROUP BY qi"""
+        rows = self.c.query(sql, parameters=set_params(self.vectors)).result_rows
         kth = {qi: ds[-1] for qi, ds in rows if len(ds) == self.k}
         if len(kth) != len(self.vectors):
             raise QueryError(f"the table has fewer than k = {self.k} vectors")

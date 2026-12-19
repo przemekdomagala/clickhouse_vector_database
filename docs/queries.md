@@ -40,14 +40,14 @@ of test vectors whose result equals the ground truth, and `PASS` if recall@k ≥
 Both files are uploaded with `clickhouse-client` into scratch `Memory` tables before the clock starts (that is
 reading the input). The measured part searches `Q1_BATCH` (default 100) test vectors per table scan: each row's
 distances to all vectors of the batch are expanded with `ARRAY JOIN`, and `groupArraySorted(k)` keeps the k best per
-test vector.
+test vector. Every test vector is its own scalar subquery (see "One scan for many query vectors" below):
 
 ```sql
-WITH (SELECT arraySort(x -> x.1, groupArray((id, vector))) FROM q1_test WHERE has({ids}, id)) AS qs
-SELECT qs[p.1].1 AS query_id, arrayMap(x -> x.2, groupArraySorted(100)((p.2, id))) AS nn
+SELECT p.1 AS qi, arrayMap(x -> x.2, groupArraySorted(100)((p.2, id))) AS nn
 FROM vectors
-ARRAY JOIN arrayMap((q, i) -> (i, cosineDistance(vector, q.2)), qs, arrayEnumerate(qs)) AS p
-GROUP BY p.1;
+ARRAY JOIN [(0, cosineDistance(vector, (SELECT vector FROM q1_test WHERE id = 0))),
+            (1, cosineDistance(vector, (SELECT vector FROM q1_test WHERE id = 1))), ...] AS p
+GROUP BY qi;
 ```
 
 ## 2, 5, 7, 9 — one query vector
@@ -69,8 +69,15 @@ Each row's distance to every input vector is expanded with `ARRAY JOIN`, so the 
 
 ```sql
 SELECT p.1 AS qi, ... FROM vectors
-ARRAY JOIN arrayMap((q, i) -> (i, cosineDistance(vector, q)), {qs}, range(length({qs}))) AS p
+ARRAY JOIN [(0, cosineDistance(vector, {q0})), (1, cosineDistance(vector, {q1})), ...] AS p
 ```
+
+**One scan for many query vectors.** Every query vector is a separate constant (a query parameter, or a scalar
+subquery in queries 1 and 11). The obvious form, one `Array(Array(Float32))` constant with
+`arrayMap((q, i) -> ..., {qs}, ...)`, makes ClickHouse copy the whole array of query vectors for every table row:
+on 20,000 cohere rows it was 10x slower for 5 vectors and 45x slower for 100 (query 1: 31 s vs 0.7 s), used up to
+3.8 GB and failed in query 11 on the 768-dimensional datasets. A `CROSS JOIN` with a table of query vectors was in
+between (3.4 s for 100).
 
 - **3:** `groupArraySorted(max k)((p.2, id))` per input vector, cut to each vector's k.
 - **6:** `WHERE p.2 <= {r} ORDER BY qi, p.2, id`; the first output line is the count per input vector
@@ -83,7 +90,7 @@ ARRAY JOIN arrayMap((q, i) -> (i, cosineDistance(vector, q)), {qs}, range(length
 ## 4 — KNN of a set in total
 
 The distance to the set is the distance to its closest member:
-`ORDER BY arrayMin(q -> cosineDistance(vector, q), {qs}), id LIMIT {k}`.
+`ORDER BY least(cosineDistance(vector, {q0}), cosineDistance(vector, {q1}), ...), id LIMIT {k}`.
 
 ## 10 — range of vectors
 
@@ -95,7 +102,7 @@ position), both ends inclusive, so `10 100 109` prints 10 vectors.
 `11 <k> <vector.csv> <m>`: the candidates are the m vectors nearest to the given vector q. A candidate x is
 returned if `distance(x, q) <= distance(x, k-th nearest neighbour of x in the table, x excluded)`, i.e. q would
 enter x's k-NN list. One scan finds the candidates, a second computes all m k-NN lists at once (as in query 3,
-excluding each candidate itself). Results are sorted by distance to q.
+each candidate a scalar subquery, excluding the candidate itself). Results are sorted by distance to q.
 
 The meaning of m (number of candidates) is our reading of the shared test plan (`11 100 inputs/vector.csv 200`,
 described as k = 100, m = 200); it is to be confirmed with the group that wrote the plan.

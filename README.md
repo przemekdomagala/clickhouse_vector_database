@@ -109,7 +109,11 @@ python3 scripts/make_fake_dataset.py ~/ADB          # 3000 x 32 random vectors a
 ```
 
 Tested in rootless Podman 5.4 on WSL2 (Debian 13, no `cpuset` controller, so the `--cpus` fallback): all queries
-match a brute-force Python reference on the fake dataset. Not yet run on the course server (Xeon E5-2609 v2: no
-AVX2, 4 cores per socket).
+match a brute-force Python reference on the fake dataset, and `db test` passes on shortened copies of the four
+real datasets (first 20,000 train rows, 100 test rows, recomputed ground truth; recall@100 = 1.0 on all four).
+Not yet run on the course server (Xeon E5-2609 v2: no AVX2, 4 cores per socket).
+
+`db start` creates the database container with the current `ADB_DIR` mounted; if `ADB_DIR` changes later,
+`./db` recreates the container (the data volume is kept, the table must be loaded again).
 
 Earlier work (HNSW index, old goals and meeting notes) is in [`archive/`](archive/) and the git history.

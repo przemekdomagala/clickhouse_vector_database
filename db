@@ -116,6 +116,15 @@ db_running() { [ "$("$ENGINE" container inspect -f '{{.State.Running}}' "$DB_CON
 
 start_db() {
     ensure_image
+    if "$ENGINE" container inspect "$DB_CONTAINER" >/dev/null 2>&1; then
+        local mounted
+        mounted="$("$ENGINE" container inspect -f \
+            '{{range .Mounts}}{{if eq .Destination "/adb"}}{{.Source}}{{end}}{{end}}' "$DB_CONTAINER")"
+        if [ "$mounted" != "$(adb_real)" ]; then
+            warn "ADB_DIR changed ($mounted -> $(adb_real)): recreating $DB_CONTAINER"
+            "$ENGINE" rm -f "$DB_CONTAINER" >/dev/null
+        fi
+    fi
     if ! db_running; then
         if "$ENGINE" container inspect "$DB_CONTAINER" >/dev/null 2>&1; then
             "$ENGINE" start "$DB_CONTAINER" >/dev/null
